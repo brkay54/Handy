@@ -1,0 +1,85 @@
+# Claude Review — on-demand semantic PR review.
+#
+# Layers human-style judgment (Rust correctness, concurrency, privacy, API/IPC
+# compatibility, cross-platform behaviour) on top of the mechanical gates in
+# code-quality.yml and test.yml. Runs ONLY when a comment or review mentions
+# @claude — never automatically on open/push — so cost and timing stay under
+# human control.
+#
+# Auth: Claude subscription via OAuth. Generate the token locally with
+#   `claude setup-token`  (1-year, subscription-scoped, inference-only)
+# then store it:
+#   `gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo brkay54/Handy`
+# Do NOT also set ANTHROPIC_API_KEY — a static API key takes precedence and you
+# would be billed per token instead of using the subscription.
+#
+# Review-only: no Edit/Write/git-push in allowedTools and contents: read, so the
+# bot comments but cannot mutate the branch.
+
+name: Claude Review
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  claude:
+    # Cheap pre-gate: skip the runner entirely unless the body mentions @claude.
+    # Also require issue_comment to be on a PR (not a plain issue).
+    if: |
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read          # read code only — bot does NOT push (inline + summary, not fix-mode)
+      pull-requests: write     # post inline + summary comments
+      issues: write            # comment threads
+      id-token: write          # required: action fetches a GitHub OIDC token
+      actions: read            # let the bot read CI results on the PR
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 0        # full history so the bot can diff against the base branch
+
+      - name: Claude review
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          trigger_phrase: "@claude"
+          # Force interactive "tag mode" even though a `prompt` is provided.
+          # Mode-detection priority is: track_progress (tag) > prompt (agent) >
+          # event mention (tag) > default (agent). Without this, supplying
+          # `prompt` selects AGENT mode, which posts NO tracking comment — the
+          # @claude bot would run silently until the review appears. With it on,
+          # the bot adds a reaction + a live progress comment, and still uses
+          # `prompt` below as the review instructions.
+          track_progress: true
+          prompt: |
+            You are the Handy PR review bot. Review ONLY the changes in this
+            pull request (the diff against the base branch).
+
+            Read .github/claude-review-guidelines.md FIRST and apply every
+            section in priority order. Also consult AGENTS.md (architecture and
+            code-style conventions) and CONTRIBUTING.md for context.
+
+            Deliver your review as:
+              - inline comments on the specific changed lines that have issues,
+                each naming the concern and a concrete fix, and
+              - one short summary comment: a one-line overall assessment, a
+                prioritized findings list (correctness and privacy first, nits
+                last), and an explicit PASS or NEEDS-CHANGES verdict.
+
+            Do NOT restate what ESLint, Prettier, `cargo fmt`, the i18n
+            translation-consistency check, or `cargo test` already enforce —
+            reference them instead. Do NOT modify code or push commits. Be
+            specific, cite file:line, and keep the summary scannable.
+          claude_args: |
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*)"
+            --max-turns 25
